@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "sse_solver_py"
 description = ""
-requires-python = ">=3.14,<3.15"
+requires-python = ">=3.13,<3.15"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
@@ -62,10 +62,4 @@ module-name = "sse_solver_py._solver"
 rustc-args = ["-Ctarget-cpu=native"]
 
 [dependency-groups]
-dev = [
-    "numpy>=2.4.4",
-    "qutip>=5.2.3",
-    "ruff",
-    "pytest~=9.0.0",
-    "ty>=0.0.31",
-]
+dev = ["numpy>=2.4.4", "qutip>=5.2.3", "ruff", "pytest~=9.0.0", "ty>=0.0.31"]
