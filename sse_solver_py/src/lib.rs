@@ -4,7 +4,10 @@ use ndarray::{Array1, Array2, Array3, array, s};
 use num_complex::Complex;
 use pyo3::IntoPyObject;
 use pyo3::types::PyList;
-use pyo3::{exceptions::PyAssertionError, prelude::*};
+use pyo3::{
+    exceptions::{PyAssertionError, PyValueError},
+    prelude::*,
+};
 use sse_solver::solvers::{
     DynamicErrorStepSolver, FixedStepSolver, Measurement, OperatorMeasurement, Solver,
     StateMeasurement, Stepper,
@@ -139,6 +142,24 @@ impl Stepper for DynStepper {
 }
 
 impl SimulationConfig {
+    /// The normalized methods normalize the whole state vector, which is not valid for
+    /// the local basis systems where the state also contains `alpha` and `ratio`.
+    fn assert_not_normalized(&self) -> PyResult<()> {
+        if matches!(
+            self.method,
+            SSEMethod::NormalizedEuler
+                | SSEMethod::NormalizedMilstein
+                | SSEMethod::NormalizedOrder2ExplicitWeak
+                | SSEMethod::NormalizedOrder2ExplicitWeakR5
+        ) {
+            return Err(PyValueError::new_err(
+                "Normalized methods cannot be used for local basis simulations, \
+                 as they would also normalize alpha and ratio",
+            ));
+        }
+        Ok(())
+    }
+
     fn get_stepper(&self) -> DynStepper {
         match self.method {
             SSEMethod::Euler => DynStepper::Euler(EulerStepper::default()),
@@ -648,6 +669,7 @@ fn solve_harmonic_semiclassical_langevin(
     params: PyRef<HarmonicLangevinSystemParameters>,
     config: PyRef<SimulationConfig>,
 ) -> PyResult<Vec<Complex<f64>>> {
+    config.assert_not_normalized()?;
     let system = get_semiclassical_langevin_system(&HarmonicLangevinParameters {
         dimensionless_mass: params.dimensionless_mass,
         dimensionless_omega: params.dimensionless_omega,
@@ -669,6 +691,7 @@ fn solve_harmonic_quantum_langevin(
     params: PyRef<HarmonicLangevinSystemParameters>,
     config: PyRef<SimulationConfig>,
 ) -> PyResult<Vec<Complex<f64>>> {
+    config.assert_not_normalized()?;
     let system = get_local_quantum_langevin_system(
         &HarmonicLangevinParameters {
             dimensionless_mass: params.dimensionless_mass,
@@ -786,6 +809,7 @@ fn solve_double_harmonic_semiclassical_langevin(
     params: PyRef<DoubleHarmonicLangevinSystemParameters>,
     config: PyRef<SimulationConfig>,
 ) -> PyResult<Vec<Complex<f64>>> {
+    config.assert_not_normalized()?;
     let system = get_semiclassical_langevin_system(&DoubleHarmonicLangevinParameters {
         dimensionless_mass: params.dimensionless_mass,
         dimensionless_omega_barrier: params.dimensionless_omega_barrier,
@@ -809,6 +833,7 @@ fn solve_double_harmonic_quantum_langevin(
     params: PyRef<DoubleHarmonicLangevinSystemParameters>,
     config: PyRef<SimulationConfig>,
 ) -> PyResult<Vec<Complex<f64>>> {
+    config.assert_not_normalized()?;
     let system = get_local_quantum_langevin_system(
         &DoubleHarmonicLangevinParameters {
             dimensionless_mass: params.dimensionless_mass,
@@ -920,6 +945,7 @@ fn solve_periodic_semiclassical_langevin(
     params: PyRef<PeriodicLangevinSystemParameters>,
     config: PyRef<SimulationConfig>,
 ) -> PyResult<Vec<Complex<f64>>> {
+    config.assert_not_normalized()?;
     let system = get_semiclassical_langevin_system(&PeriodicLangevinParameters {
         dimensionless_mass: params.dimensionless_mass,
         dimensionless_potential: params.dimensionless_potential.clone(),
@@ -943,6 +969,7 @@ fn solve_periodic_quantum_langevin(
     params: PyRef<PeriodicLangevinSystemParameters>,
     config: PyRef<SimulationConfig>,
 ) -> PyResult<Vec<Complex<f64>>> {
+    config.assert_not_normalized()?;
     let system = get_local_quantum_langevin_system(
         &PeriodicLangevinParameters {
             dimensionless_mass: params.dimensionless_mass,

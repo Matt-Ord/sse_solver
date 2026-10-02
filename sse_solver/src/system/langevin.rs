@@ -87,9 +87,15 @@ impl DoubleHarmonicLangevinParameters {
     fn c4(&self) -> f64 {
         3.0
     }
+    /// The potential is
+    /// ```latex
+    /// \frac{V(X)}{K_b T} = P (c_2 X^2 + c_3 X^3 + c_4 X^4), \qquad X = x / L
+    /// ```
+    /// with barrier curvature `V''(x) = -m \omega_b^2`. Since `L^2 = \hbar^2 / (2 m K_b T M)`,
+    /// `P = \Omega_b^2 / (24 M l r)`.
     fn prefactor(&self) -> f64 {
         let l_times_r = self.left_distance_div_lengthscale * self.right_distance_div_lengthscale;
-        self.dimensionless_omega_barrier.powi(2) / (12.0 * self.dimensionless_mass * l_times_r)
+        self.dimensionless_omega_barrier.powi(2) / (24.0 * self.dimensionless_mass * l_times_r)
     }
 }
 
@@ -115,7 +121,7 @@ impl LangevinParameters for DoubleHarmonicLangevinParameters {
                 let c3 = self.c3();
                 let c2 = self.c2();
 
-                (2.0.sqrt() * prefactor * 0.125)
+                (2.0.sqrt() * prefactor * 0.25)
                     * (4.0 * c2 * displacement_div_l
                         + 3.0 * c3 * (2.0 * displacement_div_l.powi(2) + width_factor)
                         + (4.0 * c4 * displacement_div_l)
@@ -149,7 +155,7 @@ impl LangevinParameters for DoubleHarmonicLangevinParameters {
         let c3 = self.c3();
         let c2 = self.c2();
 
-        (2.0.sqrt() * prefactor * 0.125)
+        (2.0.sqrt() * prefactor * 0.25)
             * (4.0 * c2 * displacement_div_l
                 + 3.0 * c3 * (2.0 * displacement_div_l.powi(2))
                 + (4.0 * c4 * displacement_div_l) * (2.0 * displacement_div_l.powi(2)))
@@ -355,14 +361,70 @@ fn get_double_lowered_state(psi: &ArrayView1<Complex<f64>>) -> Array1<Complex<f6
     out
 }
 
+/// The coefficient of `b` in each of the two noise terms acting on the state.
+fn get_noise_lowering_coefficients<T: LangevinParameters>(
+    params: &T,
+    ratio: Complex<f64>,
+) -> [Complex<f64>; 2] {
+    let random_scatter_prefactor = (params.kbt_div_hbar() * params.dimensionless_lambda()
+        / (params.dimensionless_mass()))
+    .sqrt();
+    let mu_plus_nu = get_mu_plus_nu(ratio, params.dimensionless_mass());
+    [
+        mu_plus_nu.conj() * random_scatter_prefactor,
+        mu_plus_nu.conj() * random_scatter_prefactor * 0.5 * Complex::new(ratio.im, ratio.re),
+    ]
+}
+
+/// Remove the component of `g` which changes the norm of `psi`, `g - Re<psi|g> psi`.
+///
+/// This is the remaining part of the `-<L> psi` term in the noise, up to a global phase.
+fn remove_norm_change(
+    psi: &ArrayView1<Complex<f64>>,
+    g: Array1<Complex<f64>>,
+) -> Array1<Complex<f64>> {
+    let norm = inner_product(psi, psi).re;
+    if norm == 0.0 {
+        return g;
+    }
+    let shift = inner_product(psi, &g.view()).re / norm;
+    g - psi.mapv(|v| v * shift)
+}
+
+/// Add the Stratonovich to Ito correction `1/2 sum_k (D g_k) g_k` for the noise on `psi`.
+///
+/// The equations of motion are derived in Stratonovich form, but the solvers are Ito.
+/// The noise on alpha is additive and ratio is deterministic, so only `psi` needs a correction.
+/// For each noise term `g(psi) = c b psi - s(psi) psi`, with `s = Re<psi|c b psi> / <psi|psi>`.
+fn add_ito_correction<T: LangevinParameters>(
+    psi: &ArrayView1<Complex<f64>>,
+    ratio: Complex<f64>,
+    params: &T,
+    psi_out: &mut ArrayViewMut1<Complex<f64>>,
+) {
+    let norm = inner_product(psi, psi).re;
+    if norm == 0.0 {
+        return;
+    }
+    for coefficient in get_noise_lowering_coefficients(params, ratio) {
+        let b_psi = get_lowered_state(psi) * coefficient;
+        let s = inner_product(psi, &b_psi.view()).re / norm;
+        let g = &b_psi - &psi.mapv(|v| v * s);
+        // (D g)[g] = c b g - s g - (D s)[g] psi
+        let b_g = get_lowered_state(&g.view()) * coefficient;
+        let ds = (inner_product(&g.view(), &b_psi.view()) + inner_product(psi, &b_g.view())).re
+            / norm
+            - s * 2.0 * inner_product(psi, &g.view()).re / norm;
+        let dg = &b_g - &g.mapv(|v| v * s) - &psi.mapv(|v| v * ds);
+        psi_out.scaled_add(Complex::new(0.5, 0.0), &dg);
+    }
+}
+
 fn build_semiclassical_incoherent_terms<T: LangevinParameters + Clone + Send + Sync + 'static>(
     params: &T,
 ) -> Vec<Box<SimpleStochasticFn>> {
     let params0 = params.clone();
     let params1 = params.clone();
-    let random_scatter_prefactor = (params.kbt_div_hbar() * params.dimensionless_lambda()
-        / (params.dimensionless_mass()))
-    .sqrt();
     vec![
         Box::new(move |_t, state| {
             let ratio = state[1];
@@ -376,10 +438,10 @@ fn build_semiclassical_incoherent_terms<T: LangevinParameters + Clone + Send + S
 
             let occupation = state.slice(s![2..]);
             let a_operator = get_lowered_state(&occupation);
-            let mu_plus_nu = get_mu_plus_nu(ratio, params0.dimensionless_mass());
+            let coefficient = get_noise_lowering_coefficients(&params0, ratio)[0];
 
             out.slice_mut(s![2..])
-                .assign(&(a_operator * (mu_plus_nu.conj() * random_scatter_prefactor)));
+                .assign(&remove_norm_change(&occupation, a_operator * coefficient));
             out
         }),
         Box::new(move |_t, state| {
@@ -394,12 +456,10 @@ fn build_semiclassical_incoherent_terms<T: LangevinParameters + Clone + Send + S
 
             let occupation = state.slice(s![2..]);
             let a_operator = get_lowered_state(&occupation);
-            let im_scatter_prefactor =
-                random_scatter_prefactor * 0.5 * Complex::new(ratio.im, ratio.re);
-            let mu_plus_nu = get_mu_plus_nu(ratio, params1.dimensionless_mass());
+            let coefficient = get_noise_lowering_coefficients(&params1, ratio)[1];
 
             out.slice_mut(s![2..])
-                .assign(&(a_operator * (mu_plus_nu.conj() * im_scatter_prefactor)));
+                .assign(&remove_norm_change(&occupation, a_operator * coefficient));
             out
         }),
     ]
@@ -411,7 +471,7 @@ fn get_ratio_derivative<T: LangevinParameters>(
     ratio: Complex<f64>,
 ) -> Complex<f64> {
     let r2 = Complex {
-        re: -0.125 * params.dimensionless_lambda(),
+        re: -0.25 * params.dimensionless_lambda(),
         im: -2.0,
     };
     let r1 = -params.dimensionless_lambda();
@@ -551,7 +611,7 @@ fn get_expect_l<T: LangevinParameters>(
     let e_10 = get_e_10(psi, ratio, params.dimensionless_mass());
     let lambda = params.dimensionless_lambda();
     let prefactor = (params.kbt_div_hbar() * lambda / (8.0 * params.dimensionless_mass())).sqrt();
-    prefactor * (ratio.conj() + 2.0) * e_10.conj() + (2.0 - ratio) * e_10
+    prefactor * ((ratio.conj() + 2.0) * e_10.conj() + (2.0 - ratio) * e_10)
 }
 
 fn get_expect_l_dagger_l<T: LangevinParameters>(
@@ -613,7 +673,7 @@ fn add_s_01_scattering<T: LangevinParameters>(
     for n in 1..ns {
         #[allow(clippy::cast_precision_loss)]
         let n_f64 = n as f64;
-        psi_out[n - 1] += s_10_val * mu_plus_nu.conj() * (n_f64 + 1.0).sqrt() * psi[n];
+        psi_out[n - 1] += s_10_val * mu_plus_nu.conj() * n_f64.sqrt() * psi[n];
     }
 }
 
@@ -632,12 +692,12 @@ fn add_s_02_scattering<T: LangevinParameters>(
     let prefactor = params.dimensionless_lambda() / (4.0 * params.dimensionless_mass());
     let s_20_val = prefactor * params.kbt_div_hbar() * (ratio.conj() * ratio.conj() - 4.0);
 
-    for n in 1..ns {
+    for n in 2..ns {
         #[allow(clippy::cast_precision_loss)]
         let n_f64 = n as f64;
-        psi_out[n - 1] += s_20_val
+        psi_out[n - 2] += s_20_val
             * (mu_plus_nu.conj() * mu_plus_nu.conj())
-            * (n_f64 * (n_f64 + 1.0)).sqrt()
+            * (n_f64 * (n_f64 - 1.0)).sqrt()
             * 0.5
             * psi[n];
     }
@@ -667,7 +727,7 @@ fn add_s_11_scattering<T: LangevinParameters>(
     for n in 1..ns {
         #[allow(clippy::cast_precision_loss)]
         let n_f64 = n as f64;
-        psi_out[n - 1] += s_11_val * mu_plus_nu.norm_sqr() * (n_f64) * psi[n];
+        psi_out[n] += s_11_val * mu_plus_nu.norm_sqr() * (n_f64) * psi[n];
     }
 }
 
@@ -701,7 +761,7 @@ fn add_residual_scattering<T: LangevinParameters>(
         #[allow(clippy::cast_possible_truncation)]
         let c_val = params.get_potential_coefficient(l as u32, alpha, ratio);
 
-        if c_val < 1e-12 {
+        if c_val.abs() < 1e-12 {
             continue;
         }
 
@@ -709,7 +769,7 @@ fn add_residual_scattering<T: LangevinParameters>(
         // Constraints: 0 <= p < ns  AND  0 <= q < ns
         // Since q = l - p, implies: p > l - ns
         // 0 <= p < ns and l - ns < p =< l
-        let p_start = 0.max(l - ns + 1);
+        let p_start = (l + 1).saturating_sub(ns);
         let p_end = l.min(ns - 1);
         for p in p_start..=p_end {
             let q = l - p;
@@ -806,6 +866,7 @@ pub fn get_local_quantum_langevin_system<T: LangevinParameters + Clone + Send + 
                 &operator_cache,
                 &mut psi_out,
             );
+            add_ito_correction(&occupation, ratio, &params_coherent, &mut psi_out);
 
             out
         }),
